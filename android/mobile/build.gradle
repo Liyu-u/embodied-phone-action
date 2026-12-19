@@ -1,0 +1,31 @@
+plugins {
+    id 'com.android.application'
+}
+
+repositories {
+    google()
+    mavenCentral()
+}
+
+android {
+    namespace 'lab.motion'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId 'lab.motion.actionlab'
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName '0.1-action-lab'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    testImplementation 'junit:junit:4.13.2'
+}
+

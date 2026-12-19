@@ -1,0 +1,10 @@
+android/.gradle/
+android/.idea/
+android/local.properties
+android/**/build/
+android/**/*.iml
+android/captures/
+**/__pycache__/
+.pytest_cache/
+.venv/
+

@@ -1,0 +1,2 @@
+"""Standalone action-teaching receiver."""
+
