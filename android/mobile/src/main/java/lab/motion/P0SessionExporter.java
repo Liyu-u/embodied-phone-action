@@ -135,7 +135,7 @@ public final class P0SessionExporter {
                 .append("\"confirmed\": false")
                 .append("},\n");
         out.append("  \"time\": {\"unit\": \"nanoseconds\", \"origin\": \"calibration\"},\n");
-        out.append("  \"limits\": {\"max_recording_ms\": 30000}\n");
+        out.append("  \"limits\": {\"max_recording_ms\": 60000}\n");
         out.append("}\n");
         return out.toString();
     }

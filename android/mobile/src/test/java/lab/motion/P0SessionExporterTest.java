@@ -59,6 +59,7 @@ public class P0SessionExporterTest {
         assertEquals(3, files.size());
         assertTrue(files.get("meta.json").contains("\"quaternion_order\": \"wxyz\""));
         assertTrue(files.get("meta.json").contains("\"model\": \"test-device\""));
+        assertTrue(files.get("meta.json").contains("\"max_recording_ms\": 60000"));
         assertEquals(5, files.get("frames.jsonl").lines().count());
         assertTrue(files.get("frames.jsonl").contains("\"event\":\"confirm\""));
         assertTrue(files.get("result.json").contains("\"sample_count\": 1"));

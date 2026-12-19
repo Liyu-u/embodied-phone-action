@@ -112,7 +112,7 @@ public class Main extends Activity implements SensorEventListener {
         });
 
         clip = label("", 16);
-        button("录制新动作（最长 30 秒）", this::startRecording);
+        button("录制新动作（最长 60 秒）", this::startRecording);
         button("保存录制", this::stop);
         button("确认当前朝向", this::confirmTarget);
         button("标记归零", this::markHome);
@@ -503,7 +503,7 @@ public class Main extends Activity implements SensorEventListener {
                 if (held) frame = value;
                 if (recording) {
                     frames.add(t + " " + value);
-                    if (t >= 30000) stop();
+                    if (t >= 60000) stop();
                 }
             } else {
                 stop();
