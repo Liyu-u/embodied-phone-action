@@ -17,6 +17,7 @@ import android.view.View;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.io.IOException;
@@ -44,7 +45,11 @@ public class Main extends Activity implements SensorEventListener {
     long last, start;
     volatile float[] base, q;
     float[] previousRaw;
-    float[] lastRaw = IDENTITY.clone();
+    private final OneEuroQuaternionFilter poseFilter = new OneEuroQuaternionFilter();
+    private float[] filteredRelative = IDENTITY;
+    private final AxisSnapController axisSnap = new AxisSnapController();
+    private AxisSnapController.Output output;
+    private Switch snapSwitch;
     int index;
     ArrayList<String> frames = new ArrayList<>();
     LinearLayout box;
@@ -97,7 +102,15 @@ public class Main extends Activity implements SensorEventListener {
         label("知行合一   /   动作实验室", 24);
         state = label("", 16);
         angles = label("等待姿态传感器", 22);
-        label("校准后录制旋转；确认保存目标朝向，标记归零不会覆盖确认目标。", 15);
+        snapSwitch = new Switch(this);
+        snapSwitch.setText("智能轴吸附");
+        snapSwitch.setTextColor(0xffc3e8eb);
+        snapSwitch.setChecked(getPreferences(0).getBoolean("axis_snap", true));
+        snapSwitch.setOnCheckedChangeListener((view, enabled) -> {
+            getPreferences(0).edit().putBoolean("axis_snap", enabled).apply();
+            output = axisSnap.reset(lastSensorTimestampNs, filteredRelative, enabled);
+        });
+        box.addView(snapSwitch);
 
         button("以当前姿态校准", this::calibrate);
         button("按住预览姿态", () -> {}).setOnTouchListener((view, event) -> {
@@ -144,6 +157,7 @@ public class Main extends Activity implements SensorEventListener {
         start = SystemClock.elapsedRealtime();
         beginSession(System.currentTimeMillis(), lastSensorTimestampNs, q);
         recording = true;
+        snapSwitch.setEnabled(false);
     }
 
     private void confirmTarget() {
@@ -155,7 +169,7 @@ public class Main extends Activity implements SensorEventListener {
         addEvent("confirm", true, relative, q, lastSensorTimestampNs, lastAccuracy);
         targetConfirmed = true;
         persistEvents();
-        toast("已确认当前目标朝向；之后归零不会覆盖它");
+        toast("已确认当前目标朝向");
     }
 
     private void markHome() {
@@ -166,7 +180,7 @@ public class Main extends Activity implements SensorEventListener {
         addEvent("home", false, relativeQuaternion(base, q), q,
                 lastSensorTimestampNs, lastAccuracy);
         persistEvents();
-        toast("已记录归零事件，确认目标保持不变");
+        toast("已记录归零事件");
     }
 
     private void replay() {
@@ -177,10 +191,12 @@ public class Main extends Activity implements SensorEventListener {
         }
         index = 0;
         playing = true;
+        snapSwitch.setEnabled(false);
         start = SystemClock.elapsedRealtime();
     }
 
     void stop() {
+        snapSwitch.setEnabled(true);
         held = false;
         playing = false;
         frame = "stop";
@@ -201,6 +217,7 @@ public class Main extends Activity implements SensorEventListener {
     }
 
     private void beginSession(long createdMs, long rawTimestampNs, float[] rawQ) {
+        resetFilter(rawTimestampNs);
         float[] safeRaw = rawQ == null ? IDENTITY.clone() : rawQ.clone();
         if (!normalize(safeRaw)) safeRaw = IDENTITY.clone();
         synchronized (sessionLock) {
@@ -217,7 +234,9 @@ public class Main extends Activity implements SensorEventListener {
                             false,
                             lastAccuracy,
                             IDENTITY,
-                            safeRaw));
+                            safeRaw,
+                            filteredRelative,
+                            output));
             targetConfirmed = false;
         }
         persistEvents();
@@ -236,7 +255,9 @@ public class Main extends Activity implements SensorEventListener {
                             enabled,
                             accuracy,
                             relative,
-                            raw));
+                            raw,
+                            filteredRelative,
+                            output));
         }
     }
 
@@ -251,13 +272,7 @@ public class Main extends Activity implements SensorEventListener {
         }
         StringBuilder data = new StringBuilder(copy.size() * 96);
         for (P0SessionExporter.Event event : copy) {
-            data.append(event.tNs).append(';')
-                    .append(event.rawTimestampNs).append(';')
-                    .append(event.event).append(';')
-                    .append(event.enabled ? '1' : '0').append(';')
-                    .append(event.accuracy).append(';')
-                    .append(numbers(event.qWxyz)).append(';')
-                    .append(numbers(event.qRawWxyz)).append('\n');
+            event.appendLocalRow(data);
         }
         getPreferences(0)
                 .edit()
@@ -274,17 +289,7 @@ public class Main extends Activity implements SensorEventListener {
             ArrayList<P0SessionExporter.Event> loaded = new ArrayList<>();
             for (String line : stored.split("\n")) {
                 if (line.isEmpty()) continue;
-                String[] parts = line.split(";", -1);
-                if (parts.length != 7) throw new IllegalArgumentException();
-                loaded.add(
-                        new P0SessionExporter.Event(
-                                Long.parseLong(parts[0]),
-                                Long.parseLong(parts[1]),
-                                parts[2],
-                                "1".equals(parts[3]),
-                                Integer.parseInt(parts[4]),
-                                parseNumbers(parts[5]),
-                                parseNumbers(parts[6])));
+                loaded.add(P0SessionExporter.Event.fromLocalRow(line));
             }
             synchronized (sessionLock) {
                 events.clear();
@@ -304,23 +309,6 @@ public class Main extends Activity implements SensorEventListener {
             }
             getPreferences(0).edit().remove("p0_events").apply();
         }
-    }
-
-    private static String numbers(float[] values) {
-        StringBuilder out = new StringBuilder();
-        for (int i = 0; i < values.length; i++) {
-            if (i > 0) out.append(',');
-            out.append(Float.toString(values[i]));
-        }
-        return out.toString();
-    }
-
-    private static float[] parseNumbers(String text) {
-        String[] parts = text.split(",");
-        if (parts.length != 4) throw new IllegalArgumentException();
-        float[] values = new float[4];
-        for (int i = 0; i < parts.length; i++) values[i] = Float.parseFloat(parts[i]);
-        return values;
     }
 
     private static final class ExportSnapshot {
@@ -477,6 +465,9 @@ public class Main extends Activity implements SensorEventListener {
                                     : held ? "控制中"
                                             : targetConfirmed ? "目标已确认" : "待机";
             state.setText(link + "   ·   " + status);
+            boolean snapped = !playing && q != null && now - last < 200 && output.weight > 0;
+            String snapLabel = snapped ? "智能轴吸附 · " + output.state : "智能轴吸附";
+            if (!snapLabel.contentEquals(snapSwitch.getText())) snapSwitch.setText(snapLabel);
             if (playing) {
                 while (index < frames.size()) {
                     String[] pair = frames.get(index).split(" ", 2);
@@ -490,13 +481,13 @@ public class Main extends Activity implements SensorEventListener {
                     stop();
                 }
             } else if (q != null && now - last < 200) {
-                float[] relative = relativeQuaternion(base, q);
+                float[] relative = output.pose;
                 String value = Arrays.toString(relative);
                 angles.setText(
                         String.format(
                                 Locale.US,
-                                "相对旋转  %.1f°\nX %.2f   Y %.2f   Z %.2f",
-                                114.59156 * Math.acos(Math.min(1, Math.abs(relative[0]))),
+                                "偏移角度 %.2f° \nX %.3f   Y %.3f   Z %.3f",
+                                angleDegrees(relative),
                                 relative[1],
                                 relative[2],
                                 relative[3]));
@@ -544,6 +535,7 @@ public class Main extends Activity implements SensorEventListener {
         base = null;
         q = null;
         previousRaw = null;
+        lastSensorTimestampNs = 0;
         super.onPause();
     }
 
@@ -553,28 +545,43 @@ public class Main extends Activity implements SensorEventListener {
         float[] raw = new float[4];
         SensorManager.getQuaternionFromVector(raw, event.values);
         if (!normalize(raw)) return;
+        long rawTimestamp =
+                event.timestamp > 0 ? event.timestamp : SystemClock.elapsedRealtimeNanos();
+        if (rawTimestamp <= lastSensorTimestampNs) return;
         if (previousRaw != null && dot(previousRaw, raw) < 0f) negate(raw);
         previousRaw = raw.clone();
         q = raw;
-        lastRaw = raw.clone();
-        long rawTimestamp =
-                event.timestamp > 0 ? event.timestamp : SystemClock.elapsedRealtimeNanos();
         lastSensorTimestampNs = rawTimestamp;
         lastAccuracy = event.accuracy;
         last = SystemClock.elapsedRealtime();
         if (base == null) {
             base = raw.clone();
+            resetFilter(rawTimestamp);
             return;
         }
+        float[] relative = relativeQuaternion(base, raw);
+        filteredRelative = poseFilter.update(rawTimestamp, relative);
+        output = axisSnap.update(rawTimestamp, filteredRelative);
         if (recording) {
             addEvent(
                     "sample",
                     true,
-                    relativeQuaternion(base, raw),
+                    relative,
                     raw,
                     rawTimestamp,
                     event.accuracy);
         }
+    }
+
+    private void resetFilter(long timestampNs) {
+        poseFilter.reset(timestampNs);
+        filteredRelative = IDENTITY;
+        output = axisSnap.reset(timestampNs, filteredRelative, snapSwitch.isChecked());
+    }
+
+    private static double angleDegrees(float[] rotation) {
+        double vector = Math.hypot(rotation[1], Math.hypot(rotation[2], rotation[3]));
+        return Math.toDegrees(2 * Math.atan2(vector, Math.abs(rotation[0])));
     }
 
     @Override

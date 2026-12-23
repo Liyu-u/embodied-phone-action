@@ -42,6 +42,8 @@ public final class P0SessionExporter {
         public final int accuracy;
         public final float[] qWxyz;
         public final float[] qRawWxyz;
+        public final float[] qFilteredWxyz;
+        final AxisSnapController.Output output;
 
         public Event(
                 long tNs,
@@ -51,6 +53,24 @@ public final class P0SessionExporter {
                 int accuracy,
                 float[] qWxyz,
                 float[] qRawWxyz) {
+            this(tNs, rawTimestampNs, event, enabled, accuracy, qWxyz, qRawWxyz, null);
+        }
+
+        public Event(
+                long tNs,
+                long rawTimestampNs,
+                String event,
+                boolean enabled,
+                int accuracy,
+                float[] qWxyz,
+                float[] qRawWxyz,
+                float[] qFilteredWxyz) {
+            this(tNs, rawTimestampNs, event, enabled, accuracy, qWxyz, qRawWxyz, qFilteredWxyz, null);
+        }
+
+        Event(long tNs, long rawTimestampNs, String event, boolean enabled, int accuracy,
+                float[] qWxyz, float[] qRawWxyz, float[] qFilteredWxyz,
+                AxisSnapController.Output output) {
             this.tNs = Math.max(0L, tNs);
             this.rawTimestampNs = rawTimestampNs;
             this.event = event;
@@ -58,6 +78,47 @@ public final class P0SessionExporter {
             this.accuracy = accuracy;
             this.qWxyz = qWxyz.clone();
             this.qRawWxyz = qRawWxyz.clone();
+            this.qFilteredWxyz = qFilteredWxyz == null ? null : qFilteredWxyz.clone();
+            this.output = output;
+        }
+
+        void appendLocalRow(StringBuilder data) {
+            data.append(tNs).append(';').append(rawTimestampNs).append(';').append(event)
+                    .append(';').append(enabled ? '1' : '0').append(';').append(accuracy);
+            appendPose(data, qWxyz);
+            appendPose(data, qRawWxyz);
+            if (qFilteredWxyz != null) appendPose(data, qFilteredWxyz);
+            if (output != null) {
+                appendPose(data, output.pose);
+                data.append(';').append(output.state).append(';').append(output.weight);
+            }
+            data.append('\n');
+        }
+
+        private static void appendPose(StringBuilder data, float[] q) {
+            data.append(';').append(q[0]).append(',').append(q[1])
+                    .append(',').append(q[2]).append(',').append(q[3]);
+        }
+
+        private static float[] parsePose(String text) {
+            String[] parts = text.split(",");
+            if (parts.length != 4) throw new IllegalArgumentException();
+            float[] pose = new float[4];
+            for (int i = 0; i < 4; i++) pose[i] = Float.parseFloat(parts[i]);
+            return pose;
+        }
+
+        static Event fromLocalRow(String line) {
+            String[] parts = line.split(";", -1);
+            if (parts.length != 7 && parts.length != 8 && parts.length != 11) {
+                throw new IllegalArgumentException("Unexpected local event length");
+            }
+            AxisSnapController.Output output = parts.length == 11
+                    ? new AxisSnapController.Output(parsePose(parts[8]), parts[9], Float.parseFloat(parts[10]))
+                    : null;
+            return new Event(Long.parseLong(parts[0]), Long.parseLong(parts[1]), parts[2],
+                    "1".equals(parts[3]), Integer.parseInt(parts[4]), parsePose(parts[5]),
+                    parsePose(parts[6]), parts.length >= 8 ? parsePose(parts[7]) : null, output);
         }
     }
 
@@ -75,7 +136,9 @@ public final class P0SessionExporter {
 
     public static byte[] buildZip(
             String sessionId, long createdEpochMs, Meta meta, List<Event> events) throws IOException {
-        String metaJson = buildMeta(sessionId, createdEpochMs, meta);
+        boolean filtered = events.stream().anyMatch(e -> e.qFilteredWxyz != null);
+        boolean hasOutput = events.stream().anyMatch(e -> e.output != null);
+        String metaJson = buildMeta(sessionId, createdEpochMs, meta, filtered, hasOutput);
         String framesJsonl = buildFrames(sessionId, events);
         String resultJson = buildResult(sessionId, meta, events);
 
@@ -94,7 +157,8 @@ public final class P0SessionExporter {
         zip.closeEntry();
     }
 
-    private static String buildMeta(String sessionId, long createdEpochMs, Meta meta) {
+    private static String buildMeta(String sessionId, long createdEpochMs, Meta meta,
+            boolean filtered, boolean hasOutput) {
         StringBuilder out = new StringBuilder(1024);
         out.append("{\n");
         out.append("  \"v\": 1,\n");
@@ -126,6 +190,30 @@ public final class P0SessionExporter {
                 .append("},\n");
         out.append("  \"frame\": \"phone_calibrated\",\n");
         out.append("  \"quaternion_order\": \"wxyz\",\n");
+        if (filtered) {
+            out.append("  \"pose_filter\": {\"algorithm\": \"one_euro_slerp_v1\", ")
+                    .append("\"min_cutoff_hz\": ").append(OneEuroQuaternionFilter.MIN_CUTOFF_HZ)
+                    .append(", \"beta_hz_per_deg_s\": ").append(OneEuroQuaternionFilter.BETA_HZ_PER_DEG_S)
+                    .append(", \"speed_cutoff_hz\": ").append(OneEuroQuaternionFilter.SPEED_CUTOFF_HZ)
+                    .append(", \"reset_gap_ns\": ").append(OneEuroQuaternionFilter.RESET_GAP_NS)
+                    .append("},\n");
+        }
+        if (hasOutput) {
+            out.append("  \"axis_snap\": {\"algorithm\":\"axis_twist_v1\"")
+                    .append(",\"dwell_ns\":").append(AxisSnapController.DWELL_NS)
+                    .append(",\"ramp_ns\":").append(AxisSnapController.RAMP_NS)
+                    .append(",\"enter_min_deg\":").append(AxisSnapController.ENTER_MIN_DEG)
+                    .append(",\"exit_min_deg\":").append(AxisSnapController.EXIT_MIN_DEG)
+                    .append(",\"enter_max_deg\":").append(AxisSnapController.ENTER_MAX_DEG)
+                    .append(",\"exit_max_deg\":").append(AxisSnapController.EXIT_MAX_DEG)
+                    .append(",\"enter_dominance\":").append(AxisSnapController.ENTER_DOMINANCE)
+                    .append(",\"exit_dominance\":").append(AxisSnapController.EXIT_DOMINANCE)
+                    .append(",\"enter_swing_deg\":").append(AxisSnapController.ENTER_SWING_DEG)
+                    .append(",\"exit_swing_deg\":").append(AxisSnapController.EXIT_SWING_DEG)
+                    .append(",\"enter_speed_dps\":").append(AxisSnapController.ENTER_SPEED_DPS)
+                    .append(",\"exit_speed_dps\":").append(AxisSnapController.EXIT_SPEED_DPS)
+                    .append("},\n");
+        }
         out.append("  \"rotation\": \"active\",\n");
         out.append("  \"handedness\": \"right\",\n");
         out.append("  \"phone_axes\": \"portrait: X right, Y top, Z out of screen\",\n");
@@ -152,6 +240,14 @@ public final class P0SessionExporter {
             out.append(",\"frame\":\"phone_calibrated\"");
             out.append(",\"q_wxyz\":").append(array(event.qWxyz));
             out.append(",\"q_raw_wxyz\":").append(array(event.qRawWxyz));
+            if (event.qFilteredWxyz != null) {
+                out.append(",\"q_filtered_wxyz\":").append(array(event.qFilteredWxyz));
+            }
+            if (event.output != null) {
+                out.append(",\"q_output_wxyz\":").append(array(event.output.pose))
+                        .append(",\"snap_state\":").append(quote(event.output.state))
+                        .append(",\"snap_weight\":").append(number(event.output.weight));
+            }
             out.append(",\"enabled\":").append(event.enabled);
             out.append(",\"quality\":").append(event.accuracy);
             out.append("}\n");
@@ -163,6 +259,8 @@ public final class P0SessionExporter {
         int sampleCount = 0;
         int confirmSeq = -1;
         float[] confirmQ = null;
+        float[] confirmFiltered = null;
+        AxisSnapController.Output confirmOutput = null;
         boolean homeMarked = false;
         long firstSample = -1;
         long lastSample = -1;
@@ -180,6 +278,8 @@ public final class P0SessionExporter {
             } else if ("confirm".equals(event.event)) {
                 confirmSeq = i;
                 confirmQ = event.qWxyz;
+                confirmFiltered = event.qFilteredWxyz;
+                confirmOutput = event.output;
             } else if ("home".equals(event.event) || "rezero".equals(event.event)) {
                 homeMarked = true;
             }
@@ -225,6 +325,14 @@ public final class P0SessionExporter {
         out.append("  \"confirm_q_wxyz\": ")
                 .append(confirmQ == null ? "null" : array(confirmQ))
                 .append(",\n");
+        if (confirmFiltered != null) {
+            out.append("  \"confirm_filtered_q_wxyz\": ").append(array(confirmFiltered)).append(",\n");
+        }
+        if (confirmOutput != null) {
+            out.append("  \"confirm_output_q_wxyz\": ").append(array(confirmOutput.pose)).append(",\n")
+                    .append("  \"confirm_snap_state\": ").append(quote(confirmOutput.state)).append(",\n")
+                    .append("  \"confirm_snap_weight\": ").append(number(confirmOutput.weight)).append(",\n");
+        }
         out.append("  \"home_marked\": ").append(homeMarked).append(",\n");
         out.append("  \"files\": [\"meta.json\", \"frames.jsonl\", \"result.json\"],\n");
         out.append("  \"measurement_quality\": ")
