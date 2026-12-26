@@ -23,6 +23,8 @@ public final class P0SessionExporter {
         public String manufacturer = "";
         public String model = "";
         public String androidRelease = "";
+        String calibrationJson, stopReason;
+        int snapVersion = 3;
         public String sensorName = "";
         public String sensorVendor = "";
         public String captureMode = "sensor_events";
@@ -44,6 +46,8 @@ public final class P0SessionExporter {
         public final float[] qRawWxyz;
         public final float[] qFilteredWxyz;
         final AxisSnapController.Output output;
+        // Null for legacy recordings whose press/ACK history cannot be recovered.
+        final Boolean held, tracking;
 
         public Event(
                 long tNs,
@@ -71,6 +75,17 @@ public final class P0SessionExporter {
         Event(long tNs, long rawTimestampNs, String event, boolean enabled, int accuracy,
                 float[] qWxyz, float[] qRawWxyz, float[] qFilteredWxyz,
                 AxisSnapController.Output output) {
+            this(tNs, rawTimestampNs, event, enabled, accuracy, qWxyz, qRawWxyz,
+                    qFilteredWxyz, output, null, null);
+        }
+
+        Event(long tNs, long rawTimestampNs, String event, boolean enabled, int accuracy,
+                float[] qWxyz, float[] qRawWxyz, float[] qFilteredWxyz,
+                AxisSnapController.Output output, Boolean held, Boolean tracking) {
+            if (Boolean.TRUE.equals(tracking) && !Boolean.TRUE.equals(held))
+                throw new IllegalArgumentException("Tracking without a press");
+            this.held = held;
+            this.tracking = tracking;
             this.tNs = Math.max(0L, tNs);
             this.rawTimestampNs = rawTimestampNs;
             this.event = event;
@@ -92,6 +107,8 @@ public final class P0SessionExporter {
                 appendPose(data, output.pose);
                 data.append(';').append(output.state).append(';').append(output.weight);
             }
+            if (held != null && tracking != null && output != null)
+                data.append(';').append(held ? 1 : 0).append(';').append(tracking ? 1 : 0);
             data.append('\n');
         }
 
@@ -109,16 +126,18 @@ public final class P0SessionExporter {
         }
 
         static Event fromLocalRow(String line) {
-            String[] parts = line.split(";", -1);
-            if (parts.length != 7 && parts.length != 8 && parts.length != 11) {
-                throw new IllegalArgumentException("Unexpected local event length");
+            String[] parts = line.split(";");
+            if (parts.length != 7 && parts.length != 8 && parts.length != 11 && parts.length != 13) {
+                throw new IllegalArgumentException("Unexpected local event length: "+parts.length+" fields, "+line.length()+" chars");
             }
-            AxisSnapController.Output output = parts.length == 11
+            AxisSnapController.Output output = parts.length >= 11
                     ? new AxisSnapController.Output(parsePose(parts[8]), parts[9], Float.parseFloat(parts[10]))
                     : null;
             return new Event(Long.parseLong(parts[0]), Long.parseLong(parts[1]), parts[2],
                     "1".equals(parts[3]), Integer.parseInt(parts[4]), parsePose(parts[5]),
-                    parsePose(parts[6]), parts.length >= 8 ? parsePose(parts[7]) : null, output);
+                    parsePose(parts[6]), parts.length >= 8 ? parsePose(parts[7]) : null, output,
+                    parts.length == 13 ? "1".equals(parts[11]) : null,
+                    parts.length == 13 ? "1".equals(parts[12]) : null);
         }
     }
 
@@ -134,19 +153,104 @@ public final class P0SessionExporter {
         return "ka-motion-" + format.format(new Date(epochMs)) + ".zip";
     }
 
+    static boolean complete(String reason) {
+        return "manual".equals(reason) || "export".equals(reason) || "duration_limit".equals(reason);
+    }
+
+    static Event stopAfter(Event e) {
+        return new Event(e.tNs,e.rawTimestampNs,"stop",false,e.accuracy,e.qWxyz,e.qRawWxyz,
+                e.qFilteredWxyz,e.output,false,false);
+    }
+
+    static boolean recover(List<Event> events) {
+        if (events.stream().noneMatch(e -> "sample".equals(e.event)) ||
+                "stop".equals(events.get(events.size()-1).event)) return false;
+        events.add(stopAfter(events.get(events.size()-1)));
+        return true;
+    }
+
+    private static void unit(float[] q) {
+        double n=0;
+        for (float x:q) n+=(double)x*x;
+        if (q.length!=4 || !(Math.abs(Math.sqrt(n)-1)<1e-4))
+            throw new IllegalArgumentException("无效姿态");
+    }
+
+    static void validate(List<Event> events) {
+        if (events.size()<3) throw new IllegalArgumentException("记录不完整");
+        Event first=events.get(0), last=null;
+        if (!"calibrate".equals(first.event) || first.enabled || first.tNs!=0 ||
+                !"stop".equals(events.get(events.size()-1).event))
+            throw new IllegalArgumentException("记录边界错误");
+        for (int i=0; i<events.size(); i++) {
+            Event e=events.get(i);
+            unit(e.qWxyz);
+            unit(e.qRawWxyz);
+            if (e.qFilteredWxyz!=null) unit(e.qFilteredWxyz);
+            if (e.output!=null) unit(e.output.pose);
+            if ((first.output==null)!=(e.output==null) ||
+                    (first.qFilteredWxyz==null)!=(e.qFilteredWxyz==null) ||
+                    (e.output!=null && e.qFilteredWxyz==null) ||
+                    e.rawTimestampNs-first.rawTimestampNs!=e.tNs)
+                throw new IllegalArgumentException("姿态字段或时间戳不一致");
+            if (i==0) {
+                for (float[] q:new float[][]{e.qWxyz,e.qFilteredWxyz,e.output==null?null:e.output.pose})
+                    if (q!=null && Math.hypot(q[1],Math.hypot(q[2],q[3]))>8.72e-6)
+                        throw new IllegalArgumentException("校准帧不是零姿态");
+                continue;
+            }
+            if ("sample".equals(e.event)) {
+                long gap=e.tNs-(last==null ? 0 : last.tNs);
+                if (!e.enabled || gap<=0 || gap>=200_000_000L)
+                    throw new IllegalArgumentException("采样中断");
+                last=e;
+            } else if (last==null || e.tNs!=last.tNs ||
+                    !("home".equals(e.event) || "confirm".equals(e.event) ||
+                    ("stop".equals(e.event) && !e.enabled && i==events.size()-1)) ||
+                    !Arrays.equals(e.qWxyz,last.qWxyz) || !Arrays.equals(e.qRawWxyz,last.qRawWxyz) ||
+                    !Arrays.equals(e.qFilteredWxyz,last.qFilteredWxyz) ||
+                    (e.output!=null && !Arrays.equals(e.output.pose,last.output.pose)))
+                throw new IllegalArgumentException("标记与采样不一致");
+        }
+    }
+
     public static byte[] buildZip(
             String sessionId, long createdEpochMs, Meta meta, List<Event> events) throws IOException {
+        return buildZip(sessionId, createdEpochMs, meta, events, null);
+    }
+
+    static byte[] buildZip(String sessionId, long createdEpochMs, Meta meta,
+            List<Event> events, String evidence) throws IOException {
         boolean filtered = events.stream().anyMatch(e -> e.qFilteredWxyz != null);
         boolean hasOutput = events.stream().anyMatch(e -> e.output != null);
         String metaJson = buildMeta(sessionId, createdEpochMs, meta, filtered, hasOutput);
         String framesJsonl = buildFrames(sessionId, events);
-        String resultJson = buildResult(sessionId, meta, events);
+        String extraFiles = "";
 
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         try (ZipOutputStream zip = new ZipOutputStream(bytes, StandardCharsets.UTF_8)) {
             put(zip, "meta.json", metaJson);
             put(zip, "frames.jsonl", framesJsonl);
-            put(zip, "result.json", resultJson);
+            if (evidence != null) {
+                try {
+                    org.json.JSONObject sim=new org.json.JSONObject(evidence);
+                    if (!sessionId.equals(sim.getString("session_id"))) throw new IOException("Session mismatch");
+                    String feedback=sim.optString("feedback_lines","");
+                    String network=sim.optString("network_lines","")+sim.optString("video_lines","");
+                    sim.remove("feedback_lines");
+                    sim.remove("network_lines");
+                    sim.remove("video_lines");
+                    extraFiles = ", \"simulation.json\"";
+                    if (!network.isEmpty() || !feedback.isEmpty()) {
+                        put(zip,"feedback.jsonl",feedback);
+                        put(zip,"network.jsonl",network);
+                        extraFiles += ", \"feedback.jsonl\", \"network.jsonl\"";
+                        sim.put("metrics_version",sim.has("pending_requests") ? 2 : 1);
+                        put(zip,"simulation.json",sim.toString());
+                    } else put(zip,"simulation.json",evidence);
+                } catch (org.json.JSONException invalid) { throw new IOException(invalid); }
+            }
+            put(zip, "result.json", buildResult(sessionId, meta, events, extraFiles));
         }
         return bytes.toByteArray();
     }
@@ -171,6 +275,8 @@ public final class P0SessionExporter {
                 .append("\"android_release\": ").append(quote(meta.androidRelease)).append(", ")
                 .append("\"sdk_int\": ").append(meta.sdkInt)
                 .append("},\n");
+        if (meta.calibrationJson != null)
+            out.append("  \"calibration_quality\": ").append(meta.calibrationJson).append(",\n");
         String sensorName =
                 meta.sensorType == 15
                         ? "TYPE_GAME_ROTATION_VECTOR"
@@ -188,6 +294,7 @@ public final class P0SessionExporter {
                 .append("\"resolution\": ").append(number(meta.sensorResolution)).append(", ")
                 .append("\"fallback\": ").append(meta.sensorFallback)
                 .append("},\n");
+        if (meta.stopReason!=null) out.append("  \"capture_contract\": 2,\n");
         out.append("  \"frame\": \"phone_calibrated\",\n");
         out.append("  \"quaternion_order\": \"wxyz\",\n");
         if (filtered) {
@@ -199,8 +306,26 @@ public final class P0SessionExporter {
                     .append("},\n");
         }
         if (hasOutput) {
-            out.append("  \"axis_snap\": {\"algorithm\":\"axis_twist_v1\"")
-                    .append(",\"dwell_ns\":").append(AxisSnapController.DWELL_NS)
+            out.append("  \"axis_snap\": {\"algorithm\":")
+                    .append(quote("axis_twist_v"+meta.snapVersion));
+            if (meta.snapVersion==3) {
+                out.append(",\"fine_window_ns\":").append(AxisSnapController.FINE_WINDOW_NS)
+                        .append(",\"fine_min_ns\":").append(AxisSnapController.FINE_MIN_NS)
+                        .append(",\"fine_side_deg\":").append(AxisSnapController.FINE_SIDE_DEG)
+                        .append(",\"diagonal_moving_ns\":").append(AxisSnapController.DIAGONAL_MOVING_NS)
+                        .append(",\"steady_side_deg\":").append(AxisSnapController.STEADY_SIDE_DEG)
+                        .append(",\"return_deg\":").append(AxisSnapController.RETURN_DEG)
+                        .append(",\"return_ns\":").append(AxisSnapController.RETURN_NS);
+            }
+            if (meta.snapVersion>=2) {
+                out.append(",\"trend_ns\":").append(AxisSnapController.TREND_NS)
+                        .append(",\"diagonal_ns\":").append(AxisSnapController.DIAGONAL_NS)
+                        .append(",\"diagonal_max_dps\":").append(AxisSnapController.DIAGONAL_MAX_DPS)
+                        .append(",\"side_deg\":").append(AxisSnapController.SIDE_DEG)
+                        .append(",\"main_range_deg\":").append(AxisSnapController.MAIN_RANGE_DEG)
+                        .append(",\"line_error_deg\":").append(AxisSnapController.LINE_ERROR_DEG);
+            }
+            out.append(",\"dwell_ns\":").append(AxisSnapController.DWELL_NS)
                     .append(",\"ramp_ns\":").append(AxisSnapController.RAMP_NS)
                     .append(",\"enter_min_deg\":").append(AxisSnapController.ENTER_MIN_DEG)
                     .append(",\"exit_min_deg\":").append(AxisSnapController.EXIT_MIN_DEG)
@@ -249,13 +374,18 @@ public final class P0SessionExporter {
                         .append(",\"snap_weight\":").append(number(event.output.weight));
             }
             out.append(",\"enabled\":").append(event.enabled);
+            if (event.held != null) {
+                out.append(",\"recording\":").append(!"stop".equals(event.event));
+                out.append(",\"preview_held\":").append(event.held);
+                out.append(",\"control_enabled\":").append(event.tracking);
+            }
             out.append(",\"quality\":").append(event.accuracy);
             out.append("}\n");
         }
         return out.toString();
     }
 
-    private static String buildResult(String sessionId, Meta meta, List<Event> events) {
+    private static String buildResult(String sessionId, Meta meta, List<Event> events, String extraFiles) {
         int sampleCount = 0;
         int confirmSeq = -1;
         float[] confirmQ = null;
@@ -311,6 +441,14 @@ public final class P0SessionExporter {
         out.append("  \"status\": \"exported\",\n");
         out.append("  \"capture_mode\": ").append(quote(meta.captureMode)).append(",\n");
         out.append("  \"event_count\": ").append(events.size()).append(",\n");
+        if (meta.stopReason!=null) {
+            boolean ok=complete(meta.stopReason);
+            out.append("  \"stop_reason\": ").append(quote(meta.stopReason)).append(",\n")
+                    .append("  \"capture_complete\": ").append(ok).append(",\n")
+                    .append("  \"interrupted\": ").append(!ok).append(",\n")
+                    .append("  \"recovered\": ").append("recovered".equals(meta.stopReason)).append(",\n")
+                    .append("  \"last_valid_sample_ns\": ").append(lastSample).append(",\n");
+        }
         out.append("  \"sample_count\": ").append(sampleCount).append(",\n");
         out.append("  \"first_sample_t_ns\": ").append(Math.max(0L, firstSample)).append(",\n");
         out.append("  \"last_sample_t_ns\": ").append(Math.max(0L, lastSample)).append(",\n");
@@ -334,7 +472,7 @@ public final class P0SessionExporter {
                     .append("  \"confirm_snap_weight\": ").append(number(confirmOutput.weight)).append(",\n");
         }
         out.append("  \"home_marked\": ").append(homeMarked).append(",\n");
-        out.append("  \"files\": [\"meta.json\", \"frames.jsonl\", \"result.json\"],\n");
+        out.append("  \"files\": [\"meta.json\", \"frames.jsonl\", \"result.json\"").append(extraFiles).append("],\n");
         out.append("  \"measurement_quality\": ")
                 .append("\"not_evaluated_without_independent_reference\"\n");
         out.append("}\n");

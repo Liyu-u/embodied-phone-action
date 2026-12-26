@@ -8,3 +8,9 @@ android/captures/
 .pytest_cache/
 .venv/
 
+
+/陀螺仪交接-*.zip
+*.handoff/
+.env*
+*.keystore
+*.jks

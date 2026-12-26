@@ -4,74 +4,21 @@ import argparse
 from hashlib import sha256
 import io
 import json
-import math
 from pathlib import Path
 import sys
 import tarfile
-from zipfile import ZipFile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "analysis"))
 from compare_filters import run_java, unit
 from ka_replay import check, stats
+from capture_contract import read_capture
 
 
 def decode_archive(path):
-    with ZipFile(path) as archive:
-        meta = json.loads(archive.read("meta.json"))
-        result = json.loads(archive.read("result.json"))
-        rows = list(map(json.loads, archive.read("frames.jsonl").splitlines()))
-    if (meta["capture_mode"] != "sensor_events" or meta["quaternion_order"] != "wxyz"
-            or meta["frame"] != "phone_calibrated" or meta["rotation"] != "active"
-            or meta["handedness"] != "right" or meta["v"] != 1):
-        raise ValueError(f"{path.name}: unsupported coordinate convention")
-    if (result["session"] != meta["session"] or len(rows) != result["event_count"]
-            or rows[0]["event"] != "calibrate" or rows[-1]["event"] != "stop"):
-        raise ValueError(f"{path.name}: incomplete session")
-    fields = ["q_wxyz"]
-    for field in ("q_filtered_wxyz", "q_output_wxyz"):
-        if any(field in row for row in rows):
-            fields.append(field)
-    if fields[-1] == "q_output_wxyz" and len(fields) != 3:
-        raise ValueError("Missing intermediate filtered poses")
-    frames = []
-    markers = {}
-    for i, r in enumerate(rows):
-        event = r["event"]
-        ns = r["t_ns"]
-        if (r["session"] != meta["session"] or r["seq"] != i or r["frame"] != meta["frame"]
-                or r["raw_timestamp_ns"] - rows[0]["raw_timestamp_ns"] != ns):
-            raise ValueError(f"{path.name}: inconsistent event {i}")
-        for key in fields:
-            q = r[key]
-            if len(q) != 4 or not abs(math.hypot(*q) - 1) < 1e-4:
-                raise ValueError(f"{path.name}: invalid pose at {i}")
-        if i == 0 or event == "sample":
-            if event == "sample" and not r["enabled"]:
-                raise ValueError(f"{path.name}: disabled sample {i}")
-            frames.append(dict(ns=ns, seq=i, raw=r["q_wxyz"]))
-            if "q_filtered_wxyz" in fields:
-                frames[-1]["filtered"] = r["q_filtered_wxyz"]
-            if "q_output_wxyz" in fields:
-                frames[-1].update(output=r["q_output_wxyz"], snap=r["snap_state"])
-        elif event in ("confirm", "home", "stop"):
-            if ns != frames[-1]["ns"] or any(r[k] != rows[i-1][k] for k in fields):
-                raise ValueError(f"{path.name}: marker not tied to a sensor sample at {i}")
-            if event == "stop" and (i != len(rows)-1 or r["enabled"]):
-                raise ValueError(f"{path.name}: invalid stop")
-            markers[event] = len(frames)-1
-            if event == "confirm":
-                confirm_seq = i
-        else:
-            raise ValueError(f"{path.name}: unexpected event {event}")
-    if (len(frames) - 1 != result["sample_count"] or ("confirm" in markers) != result["confirm_present"]
-            or ("home" in markers) != result["home_marked"]):
-        raise ValueError(f"{path.name}: mismatched summary")
-    if "confirm" in markers:
-        for k in fields:
-            if result["confirm_seq"] != confirm_seq or result["confirm_" + k] != rows[confirm_seq][k]:
-                raise ValueError(f"{path.name}: inconsistent confirmation")
-    return dict(id=meta["session"], source_sha256=sha256(path.read_bytes()).hexdigest(),
+    meta, _, _, frames, markers, fields = read_capture(path)
+    return dict(snap_algorithm=meta.get("axis_snap",{}).get("algorithm","unspecified"),
+                id=meta["session"], source_sha256=sha256(path.read_bytes()).hexdigest(),
                 origin=("raw", "filtered", "output")[len(fields)-1], markers=markers, frames=frames)
 
 
@@ -81,6 +28,7 @@ def complete_tracks(cases):
     for case in cases:
         if case["origin"] == "output":
             continue
+        case["snap_algorithm"]="axis_twist_v3"
         frames = case["frames"]
         frames[0].update(filtered=[1, 0, 0, 0], output=[1, 0, 0, 0], snap="free")
         requests.append("0")
@@ -117,7 +65,7 @@ def package(data, main, out):
     java = HERE.parent / "android/mobile/src/main/java/lab/motion"
     local = [java / "OneEuroQuaternionFilter.java", java / "AxisSnapController.java",
              HERE.parent / "analysis/ReplayFilter.java", HERE.parent / "analysis/compare_filters.py",
-             HERE / "prepare.py"]
+             HERE / "prepare.py", HERE.parent / "analysis/capture_contract.py"]
     payloads["source-hashes.json"] = json.dumps(
         {p.name: sha256(p.read_bytes()).hexdigest() for p in local}, indent=2).encode()
     payloads["sessions.json"] = json.dumps(cases, separators=(",", ":"), allow_nan=False).encode()

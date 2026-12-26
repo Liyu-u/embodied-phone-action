@@ -79,6 +79,87 @@ public class AxisSnapControllerTest {
         assertArrayEquals(ZERO, snap.reset(700_000_000, ZERO, true).pose, 0f);
     }
 
+    @Test public void deliberateSecondaryAdjustmentSurvivesHoldAndResets() {
+        hold(pose(15,0),true);
+        float[] target=pose(15,-1.5);
+        boolean sawBlend=false;
+        for (int i=1;i<=350;i++) {
+            float[] q=pose(15,-1.5*Math.min(i/250.,1));
+            if(i%2==0) for(int j=0;j<4;j++) q[j]=-q[j];
+            AxisSnapController.Output out=snap.update(400_000_000L+i*20_000_000L,q);
+            if(out.weight>0 && out.weight<1) sawBlend=true;
+        }
+        assertTrue(sawBlend);
+        assertTrue(snap.preservingCompound());
+        assertArrayEquals(target,snap.update(7_420_000_000L,target).pose,0f);
+        snap.update(7_440_000_000L,ZERO);
+        assertTrue(!snap.preservingCompound());
+    }
+
+    @Test public void fineAdjustmentAndReacquisition() {
+        hold(pose(15,0),true);
+        long ns=400_000_000L;
+        for(int i=1;i<=600;i++) snap.update(ns+=20_000_000L,pose(15,.4*i/600));
+        assertTrue(snap.preservingCompound());
+        for(int i=1;i<=100;i++) snap.update(ns+=20_000_000L,pose(15,.4*(1-i/100.)));
+        for(int i=1;i<=60;i++) snap.update(ns+=20_000_000L,pose(15,.02*Math.sin(i)));
+        assertTrue(!snap.preservingCompound());
+        assertEquals(1,snap.update(ns+=20_000_000L,pose(15,.02)).weight,0);
+        for(int i=1;i<=100;i++) snap.update(ns+=20_000_000L,pose(15,-.5*i/100));
+        assertTrue(snap.preservingCompound());
+        for(int i=1;i<=20;i++) snap.update(ns+=20_000_000L,pose(15,0));
+        assertTrue(snap.preservingCompound());
+        assertEquals(0,snap.update(ns+20_000_000L,pose(15,.32)).weight,0);
+    }
+
+    @Test public void coupledBiasOnShortTurnCannotUseHoldAsMotionTime() {
+        snap.reset(0,ZERO,true);
+        AxisSnapController.Output out=null;
+        for (int i=1;i<=500;i++) {
+            double u=Math.min(1,i/100.);
+            out=snap.update(20_000_000L*i,pose(14*u,.42*u));
+        }
+        assertEquals(1,out.weight,0);
+        assertTrue(!snap.preservingCompound());
+    }
+
+    @Test public void longHoldWithBiasAndNoiseRemainsLocked() {
+        hold(pose(15,.45),true);
+        for(int i=1;i<=800;i++) {
+            double y=.45+.06*Math.sin(.6*i)+.04*Math.sin(.01*i);
+            assertEquals("X",snap.update(400_000_000L+20_000_000L*i,pose(15,y)).state);
+        }
+    }
+
+    @Test public void slowDiagonalIsNotFlattened() {
+        snap.reset(0,ZERO,true);
+        for(int i=1;i<=200;i++) snap.update(i*20_000_000L,pose(-15*i/200.,1.5*i/200.));
+        assertTrue(snap.preservingCompound());
+        assertArrayEquals(pose(-15,1.5),snap.update(4_020_000_000L,pose(-15,1.5)).pose,0f);
+        snap.update(4_220_000_000L,pose(-15,1.5));
+        assertTrue(!snap.preservingCompound());
+    }
+
+    @Test public void ordinarySingleAxisWithCoupledBiasStillSnaps() {
+        snap.reset(0,ZERO,true);
+        AxisSnapController.Output out=null;
+        for(int i=1;i<=150;i++) {
+            double level=.5-.5*Math.cos(Math.PI*Math.min(1,i*1.4/150));
+            out=snap.update(i*20_000_000L,pose(15*level,1.2*level));
+        }
+        assertEquals("X",out.state);
+        assertEquals(1f,out.weight,0);
+    }
+
+    @Test public void constantBiasAndAlternatingNoiseRemainSnapped() {
+        hold(pose(15,1),true);
+        for(int i=1;i<=200;i++) {
+            double side=1+.08*Math.sin(.6*i);
+            assertEquals("X",snap.update(400_000_000L+i*20_000_000L,pose(15,side)).state);
+        }
+        assertTrue(!snap.preservingCompound());
+    }
+
     @Test
     public void quaternionSignAndSlowReleaseAreContinuous() {
         float[] q = pose(15, 2.4);

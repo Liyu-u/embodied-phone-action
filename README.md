@@ -6,6 +6,22 @@
 
 [快速开始](#start) · [接口](#api) · [实验与验收](#test) · [反馈流程](#update) · [反馈模板](docs/反馈模板.md) · [参考资料](#refs)
 
+## 当前交付版
+
+[第五轮算法与实验结果](docs/第五轮整改-精细姿态与实验可信度交接.md) · [录制及 STOP 规范](docs/第四轮整改-会话完整性与停止确认交接.md) · [组员接入](docs/陀螺仪交接与操作.md) · [移植方案](docs/总项目移植与接口说明.md)
+
+使用 JDK 17、Android SDK 36、Python 3.11。可在仓库根目录运行以下命令。合成样例无需 GPU、手机或原始录制。调试 APK 位于 android/mobile/build/outputs/apk/debug/。历史实验章节保留当时数据，当前接口以第四、五轮文档为准。
+
+~~~powershell
+python -B -X utf8 analysis/handoff.py docs/示教交接样例.zip
+python -B -m pytest -q tests
+Push-Location android
+.\gradlew.bat :mobile:testDebugUnitTest :mobile:assembleDebug "-Dorg.gradle.jvmargs=-Xmx2048m -Dfile.encoding=GBK"
+Pop-Location
+~~~
+
+首次 Gradle 构建需可用的 SDK 与依赖。Python 单测需要 pytest。联机时将本仓库命名为“项目分支”，与 isaac-franka-control 同级，使用后者的 Start-Plan9.cmd。真机校验和按设备调整参数仍待执行。
+
 ## 1. 目标与范围
 
 建议主场景为桌面收纳。用户说“把红盒放到中间，按我示范的方向摆”，在手机画面点选其中一个红盒，转动手机并按确认。助手展示目标预览，执行后重新观察盒体位置和标签朝向。若用户只是指定朝向，机器人自行规划如何到达，避免把人手复位也当成任务的一部分。
@@ -20,7 +36,7 @@
 
 首轮按主项目 v0.5 只做仿真、固定工具中心和逐轴 ±15°。后续场景可用办公印章归位、科研样件入槽、学习文具摆放、厨房空盒整理分别检验泛化。真机机械臂接入另行评审。
 
-**当前状态**　独立 Android 工程支持 P0 采集、确认、归零和 ZIP 导出。预览与新录制先经过 One Euro 防抖，再按开关选择智能轴吸附。会话包保留原始、防抖和最终输出三套相对姿态。详见 [One Euro 防抖对照实验](docs/OneEuro防抖实验与集成.md) 和 [智能轴吸附与快速多轴测试](docs/智能轴吸附实验与集成.md)。P1 已在 Isaac Sim 中完成文件回放和确认目标实验，见 [服务器接入与功能分析](docs/IsaacSim服务器接入与功能分析.md)。工具坐标映射仍待标定，P2 实时跟随尚未接通。
+**当前状态**　独立 Android 工程支持 P0 采集、确认、归零和 ZIP 导出。预览与新录制先经过 One Euro 防抖，再按开关选择智能轴吸附。会话包保留原始、防抖和最终输出三套相对姿态。详见 [One Euro 防抖对照实验](docs/OneEuro防抖实验与集成.md) 和 [智能轴吸附与快速多轴测试](docs/智能轴吸附实验与集成.md)。P1 已在 Isaac Sim 中完成文件回放和确认目标实验，见 [服务器接入与功能分析](docs/IsaacSim服务器接入与功能分析.md)。独立仿真链路已完成模拟器联调。工具映射和真机端到端表现仍待验收。参见[示教交接与操作](docs/陀螺仪交接与操作.md)。
 
 <a id="start"></a>
 ## 2. 第一次上手
@@ -56,7 +72,7 @@ with socket.create_connection(('127.0.0.1', 8765), timeout=2) as s:
 1. 用 Android Studio 打开主项目根目录，按 PHONE.md 配置 Android SDK、Gradle 和项目依赖。使用已授权的实体设备，执行 adb devices 检查状态。构建命令为 .\gradlew.bat :mobile:assembleDebug，安装命令为 adb install -r mobile\build\outputs\apk\debug\mobile-debug.apk。多台设备用 adb -s 指定序列号。
 2. 在动作实验室竖握手机，屏幕面向自己，锁定屏幕方向。记录机型、系统、传感器类型和握持方向。选“以当前姿态校准”，静止检查接近单位四元数。
 3. 开始录制时保持起始姿态，现有代码会重新设置基准。用刻度夹具转动约 +15°，保持一秒，回零，保存录制，点击“回放上次动作”。检查显示变化。此操作只验证本地预览。
-4. 当前独立动作实验室在 Main.java 中提供确认、归零、事件化采集和导出，录制最长 60 秒。旧版本地回放仍保留相对毫秒加四元数文本，约每 40 ms 刷新；传感器样本单独按事件记录，不把重复显示当作新测量。
+4. 当前独立动作实验室在 Main.java 中提供确认、归零、事件化采集和导出，录制最长 60 秒。本地回放与 ZIP 采用同一批传感器样本。回放时间保存为相对毫秒，界面约每 40 ms 刷新，ZIP 保留纳秒时间戳。
 
 ## 3. 开发顺序和交接
 
@@ -86,7 +102,7 @@ with socket.create_connection(('127.0.0.1', 8765), timeout=2) as s:
 ~~~
 
 - seq 在会话内递增。t_ns 为相对校准时刻的单调纳秒数。另存原始 SensorEvent.timestamp、原始姿态与采样质量。示例为稀疏展示，禁止直接用于实时保活。
-- calibrate 只设置基准，sample 仅在已授权且使能时参与控制。confirm 保存确认帧和目标，不能被后续回零覆盖。stop 不依赖姿态解析，优先停止。失效会话不可继续发送运动指令。
+- calibrate 只设置基准，sample 是采集记录。旧 enabled 字段不能证明已授权，新增状态说明见[交接文档](docs/陀螺仪交接与操作.md)。confirm 保存确认帧和目标，不能被后续回零覆盖。stop 不依赖姿态解析，优先停止。失效会话不可继续发送运动指令。
 - 反馈按 session、seq 关联，包含接收时间、执行时间、实际位置（米）、实际姿态、状态及原因。区分 received、applied、verified、rejected、stopped。每次回放创建新 run_id，保留原始示教编号。
 - 文件回放按相邻时间差调度，缺失或过长间隔应暂停并报告。实时流只处理最新有效帧，禁止恢复连接后追赶积压动作。
 

@@ -1,0 +1,67 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>动作实验室 · 会话对照</title>
+<style>
+*{box-sizing:border-box}body{background:#eff4f5;color:#153240;margin:0;font:15px/1.65 system-ui,"Microsoft YaHei",sans-serif}
+main{max-width:1240px;margin:auto;padding:26px 4%}header{background:#102633;color:#edf9fb;border-top:5px solid #30bfaa}
+h1,h2,p{margin:0 0 12px}h1{font-size:30px}h2{font-size:18px}header small{letter-spacing:.18em;color:#84dfd1}
+select,article,section{border:1px solid #d6e3e6;border-radius:12px;background:white;padding:16px}
+select{width:100%;color:#163341;font:inherit;padding:10px}section{margin:16px 0;overflow:auto}
+.grid{display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(min(100%,400px),1fr))}
+canvas{display:block;width:100%;height:220px}table{border-collapse:collapse;white-space:nowrap;width:100%;font-variant-numeric:tabular-nums}
+td,th{text-align:right;padding:9px;border-bottom:1px solid #e4ebee}th{color:#526b77;font-size:13px}
+td:first-child,th:first-child{text-align:left}#compare tr:hover,#compare tr.active{background:#d9f5ec;cursor:pointer}
+small,p{font-size:13px;color:#496777}b{color:#007969}#note{background:#fff4d8;color:#785300;padding:10px;margin:12px 0}#note:empty{display:none}
+</style>
+<header><main><small>知行合一　 /　动作实验室　 09</small><h1>示教与仿真对照</h1><select id="pick" aria-label="选择会话"></select></main></header>
+<main>
+<div id="note"></div>
+<div class="grid" id="charts"></div>
+<section><h2>时间与精度</h2><p>时间单位为毫秒。中位数与 P95 来自同一指标的独立样本，不能相加推算端到端延迟。— 表示缺少观测。</p><table id="details"></table></section>
+<section><h2>实验对照</h2><p>点击任意行查看曲线。跟随误差按指令到达时的实际腕姿计算，包含动态跟随差。</p><table id="compare"></table></section>
+<section><h2>数据口径</h2><div id="events"></div>
+<p>手机滞后取原始相对角首次达到峰值一半时，与滤波和吸附输出达到同一角度的时间差。峰值低于 3° 或没有有效交点时不估计。</p>
+<p>控制 RTT 是手机请求至回包的往返时间。物理响应从仿真收到非零目标到首次检测到大于 0.01° 的变化。虚拟腕关节无物理模拟。停止耗时为 STOP 请求到回执，不含松手到发出请求的等待。保持漂移只对照同一物理步的两次读数。</p>
+<p>视频 FPS 用连续有效的界面更新间隔计算，不含过期段。界面排队仅计解码完成至设置图片的时间。未获回包、视频跳帧与 TCP 丢包含义不同。真实丢包率、屏幕扫描显示及用户感知端到端延迟均未测量。</p></section>
+</main>
+<script>
+const sessions=/*SESSIONS*/;
+const el=id=>document.getElementById(id),pick=el('pick'),palette=['#126795','#d06632','#009479','#9465be','#ab3556','#73852e','#3859dc'];
+function add(parent,tag,text){const a=document.createElement(tag);if(text!=null)a.textContent=text;parent.append(a);return a}
+function row(table,values,head=false){const tr=add(table,'tr');for(const v of values)add(tr,head?'th':'td',v??'—');return tr}
+function chart(title,unit,keys,data){
+ const box=add(el('charts'),'article');add(box,'h2',title+'  /  '+unit);const legend=add(box,'div');
+ const series=keys.filter(k=>data[k]);if(!series.length){add(box,'p','本次没有对应数据');return}
+ for(const k of series)add(legend,'small','● '+k+'　').style.color=palette[keys.indexOf(k)];
+ const canvas=add(box,'canvas'),ctx=canvas.getContext('2d'),hint=add(box,'small','移动指针查看读数');
+ const points=series.flatMap(k=>data[k]);let xmax=.001,ymax=.001,ymin=0;
+ for(const [x,y] of points){xmax=Math.max(xmax,x);ymax=Math.max(ymax,y);ymin=Math.min(ymin,y)}
+ function draw(x){
+ const w=canvas.clientWidth,h=220;canvas.width=w*2;canvas.height=h*2;ctx.scale(2,2);ctx.font='11px system-ui';
+ const X=t=>48+(w-76)*t/xmax,Y=v=>190-170*(v-ymin)/(ymax-ymin);
+ ctx.fillStyle='#527180';ctx.strokeStyle='#e5edf0';
+ for(let i=0;i<=4;i++){let v=ymin+i*(ymax-ymin)/4,y=Y(v);ctx.fillText(v.toFixed(ymax-ymin<1?3:1),0,y+4);ctx.beginPath();ctx.moveTo(48,y);ctx.lineTo(w-18,y);ctx.stroke();ctx.fillText((i*xmax/4).toFixed(1)+'s',X(i*xmax/4)-15,210)}
+ for(const k of series){ctx.beginPath();ctx.strokeStyle=palette[keys.indexOf(k)];ctx.lineWidth=1.8;for(const [t,v] of data[k])ctx.lineTo(X(t),Y(v));ctx.stroke()}
+ if(x!=null){ctx.beginPath();ctx.moveTo(x,14);ctx.lineTo(x,190);ctx.strokeStyle='#788790';ctx.stroke();
+ hint.textContent=series.map(k=>{const p=data[k].reduce((a,b)=>Math.abs(X(a[0])-x)<Math.abs(X(b[0])-x)?a:b);return k+' '+p[1]+' @ '+p[0]+'s'}).join('　')}
+ }
+ canvas.onpointermove=e=>draw(e.offsetX);draw()
+}
+function show(){
+ const {plots,summary:s}=sessions[pick.selectedIndex];el('charts').replaceChildren();
+ el('note').textContent=[s.source==='virtual'?'本地虚拟腕关节，未运行 Isaac Sim 物理仿真。':'',s.fixture?'视频使用受控测试图像。':'',s.omitted?'记录达到上限，省略 '+s.omitted+' 条。':''].join('');
+ chart('手机姿态','°',['原始相对角','滤波','吸附输出'],plots);
+ chart('仿真腕姿','°',['腕姿角','跟随误差','偏轴角'],plots);
+ chart('通信与图像','ms',['控制 RTT','解码'],plots);
+ chart('末端位置偏移','mm',['末端偏移'],plots);
+ if(plots.J1)chart('七轴关节角','°',['J1','J2','J3','J4','J5','J6','J7'],plots);
+ if(plots.X)chart('末端世界坐标','mm',['X','Y','Z'],plots);
+ const t=el('details');t.replaceChildren();row(t,['指标','中位数','P95'],true);
+ for(const [k,v] of Object.entries({rtt_ms:'控制 RTT',first_motion_ms:'仿真首次运动',release_ack_ms:'取消预览至停止回执',stop_ms:'停止请求往返',render_ms:'渲染及读回',encode_ms:'JPEG 编码',age_ms:'渲染开始至编码完成',decode_ms:'APK 解码',ui_queue_ms:'界面排队',error_deg:'跟随误差 °',off_axis_deg:'偏轴角 °',offset_mm:'位置偏移 mm',hold_ms:'保持观测间隔',hold_drift_deg:'保持角漂移 °',hold_drift_mm:'保持位移 mm'}))row(t,[v,s[k+'_median'],s[k+'_p95']]);
+ el('events').textContent=Object.entries({filter_lag_ms:'滤波滞后 ms',output_lag_ms:'输出总滞后 ms',requests:'请求数',no_ack:'未获回包',order:'乱序',disconnects:'断连错误',stale:'画面过期',video_gaps:'视频序号缺口',confirm_deg:'确认角 °',home_deg:'归零角 °',rejections:'异常原因'}).map(([k,v])=>v+' '+(s[k]??'—')).join('　');
+ for(const [i,r] of Array.from(el('compare').rows).entries())r.className=i===pick.selectedIndex+1?'active':'';
+}
+row(el('compare'),['文件','来源','样本','反馈','RTT 中位 ms','误差 P95 °','FPS','未回包'],true);
+sessions.forEach(({summary:s},i)=>{pick.add(new Option(s.file+'　 /　'+s.source,i));row(el('compare'),[s.file,s.source,s.samples,s.feedback,s.rtt_ms_median,s.error_deg_p95,s.fps,s.no_ack]).onclick=()=>{pick.selectedIndex=i;show();window.scrollTo(0,0)}});
+pick.onchange=show;window.onresize=show;show()
+</script></html>

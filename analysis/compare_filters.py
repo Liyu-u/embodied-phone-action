@@ -260,7 +260,12 @@ def main():
     parser.add_argument("data", type=Path, help="Directory containing the original 21 P0 ZIPs")
     parser.add_argument("--out", type=Path, help="Write grid, summary and per-trial CSV files")
     parser.add_argument("--verify-java", action="store_true", help="Compare the Android implementation (JDK 17)")
+    parser.add_argument("--report",action="store_true",help="Analyze exported ZIP files without retuning")
     args = parser.parse_args()
+    if args.report:
+        from experiment_report import generate
+        generate([args.data],args.out or Path("report"))
+        return
     sessions = load_all(args.data)
     print(len(sessions), "sessions,", sum(len(s.ns) - 1 for s in sessions), "samples")
     tuning = [s for s in sessions if s.trial < 3]
